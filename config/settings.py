@@ -221,11 +221,11 @@ else:
     X_FRAME_OPTIONS = 'DENY'
 
 # ── Logging ───────────────────────────────────────────────────────────────────
-_log_dir = Path.home() / 'logs'
+_log_dir = BASE_DIR / 'logs'
 try:
     _log_dir.mkdir(exist_ok=True)
 except Exception:
-    _log_dir = BASE_DIR / 'logs'
+    _log_dir = Path.home() / 'logs'
     _log_dir.mkdir(exist_ok=True)
 
 LOGGING = {

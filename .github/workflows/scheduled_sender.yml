@@ -18,7 +18,7 @@ jobs:
     steps:
       - name: Send Trigger to Render Delivery Engine
         env:
-          RENDER_URL: https://bidalert-comms.onrender.com/api/process-queue
+          RENDER_URL: https://bidalert-comms.onrender.com/api/cron-dispatch
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           echo "========================================================"
@@ -27,13 +27,10 @@ jobs:
           echo "🇮🇳 IST Time: $(TZ='Asia/Kolkata' date)"
           echo "========================================================"
 
-          # Use repo secret if provided, or fallback to configured Render secret
           SECRET="${CRON_SECRET:-bfed7f1bd782de01ab0d99af397694650f70ae70a66f23e3df3da55177678193}"
 
-          # Call the process-queue endpoint with retry to handle Render free tier cold-start wakeups
-          RESPONSE=$(curl -s -S -X POST "$RENDER_URL" \
-            -H "Content-Type: application/json" \
-            -H "X-Cron-Secret: $SECRET" \
+          # Call the cron-dispatch endpoint with retry
+          RESPONSE=$(curl -s -S "$RENDER_URL?key=$SECRET" \
             --max-time 180 \
             --retry 3 \
             --retry-delay 15 \

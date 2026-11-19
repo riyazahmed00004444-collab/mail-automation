@@ -27,13 +27,17 @@ logger = logging.getLogger(__name__)
 
 def _verify_cron_secret(request) -> bool:
     """
-    Verify the X-Cron-Secret header using constant-time comparison (D9).
+    Verify the X-Cron-Secret header or ?key= query parameter using constant-time comparison (D9).
     Returns False if CRON_SECRET is empty or is the dev default in production.
     """
     expected = settings.CRON_SECRET
     if not expected:
         return False
-    received = request.headers.get('X-Cron-Secret', '')
+    received = (
+        request.headers.get('X-Cron-Secret', '') or
+        request.GET.get('key', '') or
+        request.POST.get('key', '')
+    )
     if not received:
         return False
     return hmac.compare_digest(expected, received)
@@ -75,6 +79,196 @@ def process_queue_api(request):
 # We keep it here to make it visible and intentional.
 from django.views.decorators.csrf import csrf_exempt
 process_queue_api = csrf_exempt(process_queue_api)
+
+
+@csrf_exempt
+def cron_dispatch_api(request):
+    """
+    GET or POST /api/cron-dispatch/?key=<CRON_SECRET>
+    Automated dispatch endpoint designed for 5-minute external cron pingers (e.g. UptimeRobot, cron-job.org).
+    Executes a fast, safe batch of 5-8 emails during active IST business hours without timing out.
+    """
+    if not _verify_cron_secret(request):
+        is_ops = request.user.is_authenticated and (
+            request.user.is_staff or request.user.groups.filter(name='automation_handler').exists()
+        )
+        if not is_ops:
+            return JsonResponse({'status': 'unauthorized', 'error': 'Invalid or missing cron key'}, status=401)
+
+    import time as py_time
+    from django.db import close_old_connections
+    from campaigns.models import Campaign
+    from sender.models import Setting, SendLog, GmailCredential, Suppression
+    from sender.gmail_sender import send_email
+    from sender.engine import _render_body, _get_unsub_url
+    from sender.timeutils import in_send_window, today_bounds
+
+    close_old_connections()
+    now_dt = timezone.now()
+    setting = Setting.get()
+
+    # 1. Update heartbeat
+    setting.last_worker_heartbeat = now_dt
+
+    # 2. Check paused
+    if setting.paused:
+        msg = f"Sending is paused: {setting.pause_reason or 'manually paused'}"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'paused'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'paused', 'message': msg})
+
+    # 3. Check quota block
+    if setting.sending_blocked_until and setting.sending_blocked_until > now_dt:
+        wait = int((setting.sending_blocked_until - now_dt).total_seconds() / 60)
+        msg = f"Quota block active for ~{wait} more minutes"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'quota_blocked'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'quota_blocked', 'message': msg})
+
+    # 4. Check active window (IST)
+    window_ok, window_reason = in_send_window(
+        now_dt,
+        window_start=setting.window_start,
+        window_end=setting.window_end,
+        allowed_weekdays=setting.allowed_weekdays(),
+    )
+    if not window_ok:
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': window_reason, 'status': 'outside_window'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'outside_window', 'message': window_reason})
+
+    # 5. Check daily cap
+    start_today, end_today = today_bounds()
+    sent_today = SendLog.objects.filter(
+        status=SendLog.STATUS_SENT,
+        sent_at__range=(start_today, end_today),
+    ).count()
+
+    daily_cap = setting.daily_cap or 100
+    if sent_today >= daily_cap:
+        msg = f"Daily cap reached: {sent_today}/{daily_cap} sent today"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'cap_reached'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'cap_reached', 'sent_today': sent_today, 'daily_cap': daily_cap, 'message': msg})
+
+    available_slots = daily_cap - sent_today
+
+    # 6. Check Gmail credential
+    cred = GmailCredential.get_active()
+    if not cred or cred.needs_reauth:
+        msg = "Gmail not connected or needs reconnecting"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'auth_error'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'auth_error', 'message': msg}, status=400)
+
+    # 7. Find eligible campaign
+    campaign = Campaign.objects.filter(
+        status__in=[Campaign.STATUS_SCHEDULED, Campaign.STATUS_SENDING]
+    ).order_by('-created_at').first()
+
+    if not campaign:
+        msg = "No active scheduled campaigns"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'no_campaign'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({'status': 'no_campaign', 'message': msg})
+
+    # Set batch size per 5-minute ping: default 6 emails, capped by available slots today
+    batch_size = min(6, available_slots)
+
+    # Claim rows
+    queued_logs = list(
+        SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED)
+        .select_related('lead')[:batch_size]
+    )
+
+    if not queued_logs:
+        campaign.status = Campaign.STATUS_DONE
+        campaign.finished_at = timezone.now()
+        campaign.save(update_fields=['status', 'finished_at'])
+        msg = f"Campaign '{campaign.name}' queue is empty (finished)"
+        return JsonResponse({'status': 'done', 'message': msg})
+
+    # 8. Dispatch batch with 1.2s humanized pacing (fast, safe inside Gunicorn timeout)
+    sent_in_batch = 0
+    failed_in_batch = 0
+    suppressed_emails = set(Suppression.objects.values_list('email', flat=True))
+
+    for log in queued_logs:
+        lead = log.lead
+        recipient_name = lead.name or lead.email.split('@')[0].capitalize()
+
+        if lead.email in suppressed_emails:
+            log.status = SendLog.STATUS_SKIPPED
+            log.error = 'Suppressed'
+            log.sent_at = timezone.now()
+            log.save(update_fields=['status', 'error', 'sent_at'])
+            continue
+
+        try:
+            unsub_url = _get_unsub_url(lead)
+            body_text = _render_body(campaign.body_text or 'Proposal details', lead, unsub_url)
+            body_html = _render_body(campaign.body_html or f'<p>{body_text}</p>', lead, unsub_url)
+            subject = _render_body(campaign.subject or 'Proposal', lead, unsub_url)
+
+            send_res = send_email(
+                credential=cred,
+                to_email=lead.email,
+                to_name=recipient_name,
+                subject=subject,
+                body_text=body_text,
+                body_html=body_html,
+                unsub_url=unsub_url,
+            )
+
+            gmail_id = str(send_res[0]) if isinstance(send_res, (list, tuple)) and len(send_res) > 0 else str(send_res)
+            msg_id_hdr = str(send_res[1]) if isinstance(send_res, (list, tuple)) and len(send_res) > 1 else ''
+
+            log.status = SendLog.STATUS_SENT
+            log.sent_at = timezone.now()
+            log.gmail_message_id = gmail_id
+            log.message_id_header = msg_id_hdr
+            log.save(update_fields=['status', 'sent_at', 'gmail_message_id', 'message_id_header'])
+
+            lead.status = Lead.STATUS_CONTACTED
+            lead.last_contacted_at = timezone.now()
+            lead.save(update_fields=['status', 'last_contacted_at'])
+
+            sent_in_batch += 1
+            py_time.sleep(1.2)
+
+        except Exception as exc:
+            logger.error('cron_dispatch_api error for %s: %s', lead.email, exc)
+            log.status = SendLog.STATUS_FAILED
+            log.error = str(exc)[:255]
+            log.sent_at = timezone.now()
+            log.save(update_fields=['status', 'error', 'sent_at'])
+            failed_in_batch += 1
+
+    # Update summary in DB
+    remaining_total = SendLog.objects.filter(status=SendLog.STATUS_QUEUED).count()
+    new_sent_today = sent_today + sent_in_batch
+    summary = {
+        'sent': sent_in_batch,
+        'sent_today': new_sent_today,
+        'daily_cap': daily_cap,
+        'failed': failed_in_batch,
+        'remaining': remaining_total,
+        'status': 'active',
+        'blocked_reason': '',
+    }
+    setting.last_worker_summary = summary
+    setting.last_worker_heartbeat = timezone.now()
+    setting.save(update_fields=['last_worker_summary', 'last_worker_heartbeat', 'updated_at'])
+
+    return JsonResponse({
+        'status': 'ok',
+        'sent_in_batch': sent_in_batch,
+        'failed_in_batch': failed_in_batch,
+        'sent_today': new_sent_today,
+        'daily_cap': daily_cap,
+        'remaining_queue': remaining_total,
+        'campaign': campaign.name,
+    })
 
 
 @ops_required
