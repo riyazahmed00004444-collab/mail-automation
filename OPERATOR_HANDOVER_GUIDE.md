@@ -127,10 +127,13 @@ Starting a campaign is now **1 single click** — no confusing scheduling forms 
 
 ### Dispatch Options:
 
-#### Option A: Automated Scheduled Dispatch (100% Hands-free via GitHub Actions)
-* A dedicated **GitHub Actions cron runner** (`.github/workflows/scheduled_sender.yml`) runs automatically every 30 minutes between **10:00 AM and 5:00 PM IST** (Monday through Saturday).
-* It securely triggers Render's `/api/process-queue` endpoint, wakes the server if asleep, and dispatches queued batches automatically up to your daily cap.
-* **Zero operator manual work required!** You can also trigger it manually at any time under the GitHub repository's **Actions** tab by clicking **"Run workflow"**.
+#### Option A: Automated Scheduled Dispatch (100% Hands-free via UptimeRobot + GitHub Actions)
+* **Primary Trigger (Recommended):** In your [UptimeRobot Dashboard](https://dashboard.uptimerobot.com/), point your 5-minute HTTP monitor to:
+  `https://bidalert-comms.onrender.com/api/cron-dispatch?key=bfed7f1bd782de01ab0d99af397694650f70ae70a66f23e3df3da55177678193`
+* Every 5 minutes, UptimeRobot keeps the service awake AND triggers a safe batch of 6 emails during your delivery window (10:00 AM – 5:00 PM IST, Mon–Sat).
+* Once your daily cap (e.g., 100 emails) is reached or outside the window, it safely rests until the next business morning.
+* **Backup Trigger:** A secondary **GitHub Actions runner** (`.github/workflows/scheduled_sender.yml`) also triggers this endpoint during business hours.
+* **Zero operator manual work required!** Emails send automatically every single morning without touching anything.
 
 #### Option B: "🚀 Live Dispatch" (Send Now & Watch Live)
 * Want to send a batch immediately without waiting for the next cron cycle?
