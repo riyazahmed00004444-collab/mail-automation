@@ -37,7 +37,8 @@ _fb_raw = env('SECRET_KEY_FALLBACKS', default='')
 SECRET_KEY_FALLBACKS = [k.strip() for k in _fb_raw.split(',') if k.strip()]
 
 # ── Hosts & Origins ───────────────────────────────────────────────────────────
-BASE_URL = env('BASE_URL', default='http://localhost:8000').rstrip('/')
+_default_base_url = os.environ.get('RENDER_EXTERNAL_URL', 'http://localhost:8000')
+BASE_URL = env('BASE_URL', default=_default_base_url).rstrip('/')
 
 _allowed = env.list('ALLOWED_HOSTS', default=['localhost', '127.0.0.1'])
 # Derive host from BASE_URL automatically
@@ -55,6 +56,7 @@ CSRF_TRUSTED_ORIGINS = [
     'http://localhost:8000',
     'http://127.0.0.1:8000',
     'https://*.pythonanywhere.com',
+    'https://*.onrender.com',
 ]
 if BASE_URL.startswith('https://') or BASE_URL.startswith('http://'):
     if BASE_URL not in CSRF_TRUSTED_ORIGINS:

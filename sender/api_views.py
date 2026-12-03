@@ -96,12 +96,18 @@ def cron_dispatch_api(request):
             return JsonResponse({'status': 'unauthorized', 'error': 'Invalid or missing cron key'}, status=401)
 
     import time as py_time
+    import uuid
+    from datetime import timedelta
     from django.db import close_old_connections
     from campaigns.models import Campaign
     from sender.models import Setting, SendLog, GmailCredential, Suppression
-    from sender.gmail_sender import send_email
-    from sender.engine import _render_body, _get_unsub_url
+    from sender.gmail_sender import send_email, ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA
+    from sender.engine import (
+        _render_body, _get_unsub_url, _claim_rows,
+        handle_send_exception, PLACEHOLDER_RE,
+    )
     from sender.timeutils import in_send_window, today_bounds
+    from leads.verifier import verify_email
 
     close_old_connections()
     now_dt = timezone.now()
@@ -161,12 +167,16 @@ def cron_dispatch_api(request):
         setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
         return JsonResponse({'status': 'auth_error', 'message': msg}, status=400)
 
-    # 7. Find eligible campaign
-    campaign = Campaign.objects.filter(
-        status__in=[Campaign.STATUS_SCHEDULED, Campaign.STATUS_SENDING]
-    ).order_by('-created_at').first()
+    # 7. Find eligible campaign (respecting start_at, oldest first)
+    eligible_campaigns = list(
+        Campaign.objects.filter(
+            status__in=[Campaign.STATUS_SCHEDULED, Campaign.STATUS_SENDING],
+        ).filter(
+            Q(start_at__isnull=True) | Q(start_at__lte=now_dt)
+        ).order_by('created_at')
+    )
 
-    if not campaign:
+    if not eligible_campaigns:
         msg = "No active scheduled campaigns"
         setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'no_campaign'}
         setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
@@ -174,42 +184,123 @@ def cron_dispatch_api(request):
 
     # Set batch size per 5-minute ping: default 6 emails, capped by available slots today
     batch_size = min(6, available_slots)
+    my_token = uuid.uuid4()
+    campaign = None
+    rows = []
 
-    # Claim rows
-    queued_logs = list(
-        SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED)
-        .select_related('lead')[:batch_size]
-    )
+    for candidate in eligible_campaigns:
+        claimed_ids = _claim_rows(candidate, batch_size, my_token)
+        if claimed_ids:
+            campaign = candidate
+            rows = list(
+                SendLog.objects.select_related('lead', 'campaign')
+                .filter(id__in=claimed_ids, claim_token=my_token)
+            )
+            break
+        # Only mark done if no queued rows remain at all (including deferred retries)
+        if not SendLog.objects.filter(campaign=candidate, status=SendLog.STATUS_QUEUED).exists():
+            candidate.status = Campaign.STATUS_DONE
+            candidate.finished_at = timezone.now()
+            candidate.save(update_fields=['status', 'finished_at'])
 
-    if not queued_logs:
-        campaign.status = Campaign.STATUS_DONE
-        campaign.finished_at = timezone.now()
-        campaign.save(update_fields=['status', 'finished_at'])
-        msg = f"Campaign '{campaign.name}' queue is empty (finished)"
+    if not campaign or not rows:
+        msg = "No ready queued recipients across active campaigns"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'done'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
         return JsonResponse({'status': 'done', 'message': msg})
+
+    if campaign.status == Campaign.STATUS_SCHEDULED:
+        campaign.status = Campaign.STATUS_SENDING
+        campaign.save(update_fields=['status'])
 
     # 8. Dispatch batch with 1.2s humanized pacing (fast, safe inside Gunicorn timeout)
     sent_in_batch = 0
     failed_in_batch = 0
+    skipped_in_batch = 0
     suppressed_emails = set(Suppression.objects.values_list('email', flat=True))
+    min_days = setting.min_days_between_emails
+    freq_cutoff = now_dt - timedelta(days=min_days)
+    recently_contacted_ids = set(
+        SendLog.objects.filter(
+            status=SendLog.STATUS_SENT,
+            sent_at__gte=freq_cutoff,
+        ).values_list('lead_id', flat=True)
+    )
 
-    for log in queued_logs:
+    for log in rows:
         lead = log.lead
         recipient_name = lead.name or lead.email.split('@')[0].capitalize()
 
         if lead.email in suppressed_emails:
             log.status = SendLog.STATUS_SKIPPED
-            log.error = 'Suppressed'
+            log.error = 'Suppressed at send time'
             log.sent_at = timezone.now()
-            log.save(update_fields=['status', 'error', 'sent_at'])
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=['status', 'error', 'sent_at', 'claim_token', 'claimed_at'])
+            skipped_in_batch += 1
             continue
 
-        try:
-            unsub_url = _get_unsub_url(lead)
-            body_text = _render_body(campaign.body_text or 'Proposal details', lead, unsub_url)
-            body_html = _render_body(campaign.body_html or f'<p>{body_text}</p>', lead, unsub_url)
-            subject = _render_body(campaign.subject or 'Proposal', lead, unsub_url)
+        if lead.pk in recently_contacted_ids:
+            log.status = SendLog.STATUS_SKIPPED
+            log.error = f'Contacted recently (within {min_days} days)'
+            log.sent_at = timezone.now()
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=['status', 'error', 'sent_at', 'claim_token', 'claimed_at'])
+            skipped_in_batch += 1
+            continue
 
+        is_valid, reject_reason = verify_email(lead.email)
+        if not is_valid:
+            log.status = SendLog.STATUS_SKIPPED
+            log.error = f'Address check: {reject_reason}'
+            log.sent_at = timezone.now()
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=['status', 'error', 'sent_at', 'claim_token', 'claimed_at'])
+            lead.status = Lead.STATUS_BOUNCED
+            lead.save(update_fields=['status'])
+            Suppression.objects.get_or_create(
+                email=lead.email,
+                defaults={'reason': Suppression.REASON_BOUNCED, 'notes': f'Pre-send: {reject_reason}'}
+            )
+            skipped_in_batch += 1
+            continue
+
+        unsub_url = _get_unsub_url(lead)
+        body_text = _render_body(campaign.body_text or 'Proposal details', lead, unsub_url)
+        body_html = _render_body(campaign.body_html or f'<p>{body_text}</p>', lead, unsub_url)
+        subject = _render_body(campaign.subject or 'Proposal', lead, unsub_url)
+
+        leftover = PLACEHOLDER_RE.findall(body_text + body_html + subject)
+        if leftover:
+            log.status = SendLog.STATUS_SKIPPED
+            log.error = f'Unfilled placeholders: {leftover}'
+            log.sent_at = timezone.now()
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=['status', 'error', 'sent_at', 'claim_token', 'claimed_at'])
+            skipped_in_batch += 1
+            continue
+
+        if log.gmail_message_id:
+            log.status = SendLog.STATUS_SENT
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=['status', 'claim_token', 'claimed_at'])
+            sent_in_batch += 1
+            continue
+
+        if not log.message_id_header:
+            try:
+                base_domain = settings.BASE_URL.split('//')[1].rstrip('/')
+            except Exception:
+                base_domain = 'bidalert.in'
+            log.message_id_header = f'<{uuid.uuid4().hex}@{base_domain}>'
+            log.save(update_fields=['message_id_header'])
+
+        try:
             send_res = send_email(
                 credential=cred,
                 to_email=lead.email,
@@ -218,37 +309,75 @@ def cron_dispatch_api(request):
                 body_text=body_text,
                 body_html=body_html,
                 unsub_url=unsub_url,
+                message_id_header=log.message_id_header,
             )
 
             gmail_id = str(send_res[0]) if isinstance(send_res, (list, tuple)) and len(send_res) > 0 else str(send_res)
-            msg_id_hdr = str(send_res[1]) if isinstance(send_res, (list, tuple)) and len(send_res) > 1 else ''
+            msg_id_hdr = str(send_res[1]) if isinstance(send_res, (list, tuple)) and len(send_res) > 1 else log.message_id_header
 
             log.status = SendLog.STATUS_SENT
             log.sent_at = timezone.now()
             log.gmail_message_id = gmail_id
             log.message_id_header = msg_id_hdr
-            log.save(update_fields=['status', 'sent_at', 'gmail_message_id', 'message_id_header'])
+            log.claim_token = None
+            log.claimed_at = None
+            log.save(update_fields=[
+                'status', 'sent_at', 'gmail_message_id', 'message_id_header', 'claim_token', 'claimed_at'
+            ])
 
             lead.status = Lead.STATUS_CONTACTED
             lead.last_contacted_at = timezone.now()
             lead.save(update_fields=['status', 'last_contacted_at'])
 
             sent_in_batch += 1
+            recently_contacted_ids.add(lead.pk)
             py_time.sleep(1.2)
 
         except Exception as exc:
-            logger.error('cron_dispatch_api error for %s: %s', lead.email, exc)
-            log.status = SendLog.STATUS_FAILED
-            log.error = str(exc)[:255]
-            log.sent_at = timezone.now()
-            log.save(update_fields=['status', 'error', 'sent_at'])
-            failed_in_batch += 1
+            outcome = handle_send_exception(log, lead, cred, setting, exc)
+            if outcome['error_class'] in (ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA):
+                # Release any remaining claimed rows in this batch back to queued
+                SendLog.objects.filter(
+                    id__in=[r.id for r in rows if r.status == SendLog.STATUS_SENDING],
+                    claim_token=my_token,
+                ).update(status=SendLog.STATUS_QUEUED, claimed_at=None, claim_token=None)
+
+                remaining_total = SendLog.objects.filter(status=SendLog.STATUS_QUEUED).count()
+                status_code_name = 'auth_error' if outcome['error_class'] == ERROR_CLASS_AUTH else 'quota_blocked'
+                setting.last_worker_summary = {
+                    'sent': sent_in_batch,
+                    'skipped': skipped_in_batch,
+                    'failed': failed_in_batch,
+                    'remaining': remaining_total,
+                    'blocked_reason': outcome['stop_reason'],
+                    'status': status_code_name,
+                }
+                setting.last_worker_heartbeat = timezone.now()
+                setting.save(update_fields=['last_worker_summary', 'last_worker_heartbeat', 'updated_at'])
+                return JsonResponse(
+                    {
+                        'status': status_code_name,
+                        'message': outcome['stop_reason'],
+                        'sent_in_batch': sent_in_batch,
+                        'remaining_queue': remaining_total,
+                    },
+                    status=400 if outcome['error_class'] == ERROR_CLASS_AUTH else 200,
+                )
+            if outcome['failed']:
+                failed_in_batch += 1
+
+    # Mark campaign done if no queued rows remain
+    if not SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED).exists():
+        campaign.status = Campaign.STATUS_DONE
+        campaign.finished_at = timezone.now()
+        campaign.save(update_fields=['status', 'finished_at'])
 
     # Update summary in DB
     remaining_total = SendLog.objects.filter(status=SendLog.STATUS_QUEUED).count()
     new_sent_today = sent_today + sent_in_batch
     summary = {
         'sent': sent_in_batch,
+        'skipped': skipped_in_batch,
         'sent_today': new_sent_today,
         'daily_cap': daily_cap,
         'failed': failed_in_batch,

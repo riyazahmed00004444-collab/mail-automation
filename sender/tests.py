@@ -377,3 +377,104 @@ class SchedulerHubTests(TestCase):
         camp.refresh_from_db()
         self.assertEqual(camp.status, Campaign.STATUS_PAUSED)
 
+
+class AuthReauthAndCronDispatchTests(TestCase):
+    """Regression tests for password-reset OAuth revocation and reconnect flow."""
+
+    def test_auto_pause_safety_net_saves_cleanly(self):
+        from sender.engine import _auto_pause_if_needed
+
+        setting = Setting.get()
+        setting.paused = False
+        setting.save()
+
+        campaign = make_campaign(name='Safety Net Camp')
+        now = timezone.now()
+        for i in range(10):
+            lead = make_lead(email=f'safetynet{i}@example.com')
+            SendLog.objects.create(
+                campaign=campaign,
+                lead=lead,
+                status=SendLog.STATUS_BOUNCED,
+                sent_at=now - timedelta(hours=1),
+            )
+
+        reason = _auto_pause_if_needed(setting)
+        self.assertIsNotNone(reason)
+        setting.refresh_from_db()
+        self.assertTrue(setting.paused)
+
+    @patch('leads.verifier.verify_email', return_value=(True, 'OK'))
+    @patch('sender.gmail_sender.send_email', side_effect=Exception('invalid_grant: Token has been expired or revoked'))
+    @patch('sender.timeutils.in_send_window', return_value=(True, ''))
+    def test_cron_dispatch_auth_error_flags_reauth_and_preserves_queue(self, mock_window, mock_send, mock_verify):
+        from django.test import override_settings
+
+        setting = Setting.get()
+        setting.paused = False
+        setting.save()
+        cred = make_credential()
+
+        campaign = make_campaign(name='Cron Auth Test')
+        lead1 = make_lead(email='new1@gmail.com')
+        lead2 = make_lead(email='new2@gmail.com')
+        log1 = SendLog.objects.create(campaign=campaign, lead=lead1, status=SendLog.STATUS_QUEUED)
+        log2 = SendLog.objects.create(campaign=campaign, lead=lead2, status=SendLog.STATUS_QUEUED)
+
+        with override_settings(CRON_SECRET='test-secret'):
+            resp = self.client.get('/api/cron-dispatch?key=test-secret')
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()['status'], 'auth_error')
+        cred.refresh_from_db()
+        self.assertTrue(cred.needs_reauth)
+        log1.refresh_from_db()
+        log2.refresh_from_db()
+        self.assertEqual(log1.status, SendLog.STATUS_QUEUED)
+        self.assertEqual(log2.status, SendLog.STATUS_QUEUED)
+
+    def test_gmail_callback_clears_needs_reauth_and_keeps_refresh_token(self):
+        user = User.objects.create_user(username='oauthadmin', password='pass123', is_staff=True)
+        self.client.login(username='oauthadmin', password='pass123')
+
+        cred = make_credential()
+        cred.needs_reauth = True
+        cred.refresh_token = 'existing-refresh-token'
+        cred.save()
+
+        session = self.client.session
+        session['gmail_oauth_state'] = 'test-state'
+        session.save()
+
+        fake_flow = MagicMock()
+        fake_creds = MagicMock()
+        fake_creds.token = 'new-access-token'
+        fake_creds.refresh_token = None
+        fake_creds.expiry = None
+        fake_creds.scopes = ['https://www.googleapis.com/auth/gmail.send']
+        fake_flow.credentials = fake_creds
+
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {'email': cred.email}
+
+        with patch('accounts.gmail_views._build_flow', return_value=fake_flow), \
+             patch('requests.get', return_value=fake_resp):
+            resp = self.client.get('/gmail/callback/?state=test-state&code=abc')
+
+        self.assertEqual(resp.status_code, 302)
+        cred.refresh_from_db()
+        self.assertFalse(cred.needs_reauth)
+        self.assertEqual(cred.access_token, 'new-access-token')
+        self.assertEqual(cred.refresh_token, 'existing-refresh-token')
+
+    def test_gmail_redirect_uri_uses_active_https_host_in_prod(self):
+        from django.test import override_settings
+        from accounts.gmail_views import _get_redirect_uri
+
+        rf = RequestFactory()
+        req = rf.get('/gmail/connect/', HTTP_HOST='bidalert-comms.onrender.com')
+        with override_settings(DEBUG=False, ALLOWED_HOSTS=['bidalert-comms.onrender.com']):
+            uri = _get_redirect_uri(req)
+        self.assertEqual(uri, 'https://bidalert-comms.onrender.com/gmail/callback/')
+
+

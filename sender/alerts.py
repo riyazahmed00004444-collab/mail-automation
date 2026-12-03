@@ -2,9 +2,9 @@
 sender/alerts.py — Automated alerts for low leads depletion and system notifications.
 """
 import logging
-from datetime import date
-from django.utils import timezone
+from django.conf import settings
 from sender.models import Setting, GmailCredential
+from sender.timeutils import now_local
 from leads.models import Lead
 
 logger = logging.getLogger(__name__)
@@ -43,7 +43,7 @@ def check_and_send_low_leads_alert() -> dict:
     if not is_low:
         return result
 
-    today = date.today()
+    today = now_local().date()
     if setting.last_low_lead_alert_date == today:
         result['alert_sent_today'] = True
         return result
@@ -66,8 +66,8 @@ def check_and_send_low_leads_alert() -> dict:
         f"• Current Daily Sending Cap: {daily_cap} emails/day\n"
         f"• Estimated Days Left: {days_left} day(s)\n\n"
         f"To prevent your automated campaign scheduler from stalling, please upload or dump fresh leads.\n\n"
-        f"👉 Upload Leads: http://127.0.0.1:8000/leads/upload/\n"
-        f"👉 Direct Compose & Recipient Dumper: http://127.0.0.1:8000/compose/direct/\n\n"
+        f"👉 Upload Leads: {settings.BASE_URL}/leads/upload/\n"
+        f"👉 Direct Compose & Recipient Dumper: {settings.BASE_URL}/compose/direct/\n\n"
         f"— BidAlert System"
     )
 

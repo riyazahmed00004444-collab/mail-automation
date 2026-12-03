@@ -12,6 +12,8 @@ services:
         value: "false"
       - key: ALLOWED_HOSTS
         value: "*"
+      - key: BASE_URL
+        value: "https://bidalert-comms.onrender.com"
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY

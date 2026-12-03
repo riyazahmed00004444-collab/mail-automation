@@ -353,14 +353,16 @@ def live_dispatch_stream_api(request):
     """
     def event_stream():
         import time as py_time
+        from django.db.models import Q
         from sender.models import Suppression
         from leads.models import Lead
-        from sender.gmail_sender import send_email
-        from sender.engine import _render_body, _get_unsub_url
+        from sender.gmail_sender import send_email, ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA
+        from sender.engine import _render_body, _get_unsub_url, handle_send_exception
         from django.db import close_old_connections
 
         close_old_connections()
         start_today, end_today = today_bounds()
+        setting = Setting.get()
 
         # Extract parameters
         campaign_id = request.GET.get('campaign_id') or request.POST.get('campaign_id')
@@ -376,6 +378,12 @@ def live_dispatch_stream_api(request):
         cred = GmailCredential.get_active()
         if not cred:
             yield json.dumps({'type': 'error', 'message': '❌ No Gmail account connected. Go to Settings → Gmail to connect.'}) + '\n'
+            return
+        if cred.needs_reauth:
+            yield json.dumps({
+                'type': 'error',
+                'message': '❌ Gmail needs reconnecting (password changed or token revoked). Go to Settings → Gmail to reconnect.'
+            }) + '\n'
             return
 
         yield json.dumps({'type': 'auth', 'message': f'🔑 Authenticated with Gmail: {cred.email}'}) + '\n'
@@ -402,14 +410,16 @@ def live_dispatch_stream_api(request):
             'message': f'📋 Active Campaign: "{campaign.name}"'
         }) + '\n'
 
-        # Check queued send logs for this campaign
+        # Check queued send logs for this campaign (ready for attempt)
+        now_dt = timezone.now()
         queued_logs = list(
             SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED)
+            .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=now_dt))
             .select_related('lead')[:batch_size]
         )
 
-        # If campaign has 0 queued rows, auto-populate from available leads so the user can test immediately!
-        if not queued_logs:
+        # If campaign has 0 queued rows at all, auto-populate from available leads so the user can test immediately!
+        if not queued_logs and not SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED).exists():
             yield json.dumps({
                 'type': 'info',
                 'message': '🔍 Campaign has 0 queued recipients. Pulling leads from database...'
@@ -422,12 +432,14 @@ def live_dispatch_stream_api(request):
                 .exclude(send_logs__campaign=campaign)
                 .filter(status=Lead.STATUS_NEW)[:batch_size]
             )
-            # If still needed, any non-suppressed lead
+            # If still needed, any non-suppressed active/contacted lead not yet in this campaign
             if len(available_leads) < batch_size:
                 needed = batch_size - len(available_leads)
                 already_ids = [l.id for l in available_leads]
                 more = list(
                     Lead.objects.exclude(email__in=suppressed_emails)
+                    .exclude(status__in=[Lead.STATUS_UNSUBSCRIBED, Lead.STATUS_BOUNCED])
+                    .exclude(send_logs__campaign=campaign)
                     .exclude(id__in=already_ids)[:needed]
                 )
                 available_leads.extend(more)
@@ -452,10 +464,16 @@ def live_dispatch_stream_api(request):
                 }) + '\n'
 
         if not queued_logs:
-            yield json.dumps({
-                'type': 'error',
-                'message': '❌ No leads available in the system. Please upload a CSV or add leads in Leads.'
-            }) + '\n'
+            if SendLog.objects.filter(campaign=campaign, status=SendLog.STATUS_QUEUED).exists():
+                yield json.dumps({
+                    'type': 'error',
+                    'message': '⏳ Queued recipients are waiting for retry backoff before the next attempt.'
+                }) + '\n'
+            else:
+                yield json.dumps({
+                    'type': 'error',
+                    'message': '❌ No leads available in the system. Please upload a CSV or add leads in Leads.'
+                }) + '\n'
             return
 
         total_to_send = len(queued_logs)
@@ -532,12 +550,16 @@ def live_dispatch_stream_api(request):
 
             except Exception as exc:
                 err_str = str(exc)
-                logger.error('Live dispatch send error for %s: %s', lead.email, exc)
-                log.status = SendLog.STATUS_FAILED
-                log.error = err_str[:255]
-                log.sent_at = timezone.now()
-                log.save(update_fields=['status', 'error', 'sent_at'])
-                failed_count += 1
+                outcome = handle_send_exception(log, lead, cred, setting, exc)
+                if outcome['error_class'] in (ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA):
+                    yield json.dumps({
+                        'type': 'error',
+                        'message': f'❌ {outcome["stop_reason"]}'
+                    }) + '\n'
+                    return
+
+                if outcome['failed']:
+                    failed_count += 1
 
                 yield json.dumps({
                     'type': 'failed',

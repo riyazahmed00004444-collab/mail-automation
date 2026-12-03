@@ -158,7 +158,7 @@ def _auto_pause_if_needed(setting: Setting) -> str | None:
         setting.paused = True
         setting.pause_reason = reason
         setting.paused_at = timezone.now()
-        setting.save(update_keys=['paused', 'pause_reason', 'paused_at', 'updated_at'])
+        setting.save(update_fields=['paused', 'pause_reason', 'paused_at', 'updated_at'])
         logger.warning(reason)
         return reason
 
@@ -194,6 +194,88 @@ def _get_eligible_campaigns():
     return list(
         SendLog._meta.model._default_manager.none().__class__.objects.none()
     )  # placeholder — see below
+
+def handle_send_exception(log, lead, credential, setting, exc) -> dict:
+    """
+    Classify a send exception and update SendLog, GmailCredential, Setting, and Lead.
+    Shared by run_once(), cron_dispatch_api(), and live_dispatch_stream_api().
+    """
+    error_str = str(exc)
+    error_class = classify_error(exc)
+    logger.error('Send failed [%s] for %s: %s', error_class, lead.email, error_str)
+
+    if error_class == ERROR_CLASS_AUTH:
+        credential.needs_reauth = True
+        credential.save(update_fields=['needs_reauth'])
+        log.status = SendLog.STATUS_QUEUED
+        log.claim_token = None
+        log.claimed_at = None
+        log.save(update_fields=['status', 'claim_token', 'claimed_at'])
+        return {
+            'error_class': error_class,
+            'retried': False,
+            'failed': False,
+            'stop_reason': 'Gmail needs reconnecting — stopping run',
+        }
+
+    if error_class == ERROR_CLASS_QUOTA:
+        setting.sending_blocked_until = timezone.now() + timedelta(hours=1)
+        setting.save(update_fields=['sending_blocked_until', 'updated_at'])
+        log.status = SendLog.STATUS_QUEUED
+        log.claim_token = None
+        log.claimed_at = None
+        log.save(update_fields=['status', 'claim_token', 'claimed_at'])
+        return {
+            'error_class': error_class,
+            'retried': False,
+            'failed': False,
+            'stop_reason': 'Gmail quota exceeded — blocked for 1 hour',
+        }
+
+    if error_class == ERROR_CLASS_PERMANENT:
+        log.status = SendLog.STATUS_BOUNCED
+        log.error = error_str[:500]
+        log.sent_at = timezone.now()
+        log.claim_token = None
+        log.claimed_at = None
+        log.save(update_fields=['status', 'error', 'sent_at', 'claim_token', 'claimed_at'])
+        Suppression.objects.get_or_create(
+            email=lead.email,
+            defaults={'reason': Suppression.REASON_BOUNCED}
+        )
+        lead.status = 'bounced'
+        lead.save(update_fields=['status'])
+        return {
+            'error_class': error_class,
+            'retried': False,
+            'failed': True,
+            'stop_reason': '',
+        }
+
+    log.attempts = (log.attempts or 0) + 1
+    retried = False
+    if log.attempts >= MAX_ATTEMPTS:
+        log.status = SendLog.STATUS_FAILED
+        log.error = f'Failed after {MAX_ATTEMPTS} attempts: {error_str[:400]}'
+        log.sent_at = timezone.now()
+    else:
+        delay_secs = RETRY_DELAYS[min(log.attempts - 1, len(RETRY_DELAYS) - 1)]
+        log.status = SendLog.STATUS_QUEUED
+        log.next_attempt_at = timezone.now() + timedelta(seconds=delay_secs)
+        log.error = f'Transient error (attempt {log.attempts}): {error_str[:300]}'
+        retried = True
+    log.claim_token = None
+    log.claimed_at = None
+    log.save(update_fields=[
+        'attempts', 'status', 'next_attempt_at', 'error', 'sent_at', 'claim_token', 'claimed_at'
+    ])
+    return {
+        'error_class': error_class,
+        'retried': retried,
+        'failed': True,
+        'stop_reason': '',
+    }
+
 
 def _get_eligible_campaigns_real():
     """Return campaigns whose status allows sending."""
@@ -454,66 +536,15 @@ def run_once(max_seconds: int = 3000, dry_run: bool = False) -> dict:
                     time.sleep(delay)
 
             except Exception as exc:
-                error_str = str(exc)
-                error_class = classify_error(exc)
-                logger.error('Send failed [%s] for %s: %s', error_class, lead.email, error_str)
-
-                if error_class == ERROR_CLASS_AUTH:
-                    credential.needs_reauth = True
-                    credential.save(update_fields=['needs_reauth'])
-                    log.status = SendLog.STATUS_QUEUED
-                    log.claim_token = None
-                    log.claimed_at = None
-                    log.save()
+                outcome = handle_send_exception(log, lead, credential, setting, exc)
+                if outcome['error_class'] in (ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA):
                     return make_result(
                         sent=sent, skipped=skipped, failed=failed,
-                        blocked_reason='Gmail needs reconnecting — stopping run',
+                        blocked_reason=outcome['stop_reason'],
                     )
-
-                if error_class == ERROR_CLASS_QUOTA:
-                    setting.sending_blocked_until = timezone.now() + timedelta(hours=1)
-                    setting.save(update_fields=['sending_blocked_until', 'updated_at'])
-                    log.status = SendLog.STATUS_QUEUED
-                    log.claim_token = None
-                    log.claimed_at = None
-                    log.save()
-                    return make_result(
-                        sent=sent, skipped=skipped, failed=failed,
-                        blocked_reason='Gmail quota exceeded — blocked for 1 hour',
-                    )
-
-                if error_class == ERROR_CLASS_PERMANENT:
-                    log.status = SendLog.STATUS_BOUNCED
-                    log.error = error_str[:500]
-                    log.sent_at = timezone.now()
-                    log.claim_token = None
-                    log.claimed_at = None
-                    log.save()
-                    Suppression.objects.get_or_create(
-                        email=lead.email,
-                        defaults={'reason': Suppression.REASON_BOUNCED}
-                    )
-                    lead.status = 'bounced'
-                    lead.save(update_fields=['status'])
-                    failed += 1
-
-                else:  # transient
-                    log.attempts = (log.attempts or 0) + 1
-                    if log.attempts >= MAX_ATTEMPTS:
-                        log.status = SendLog.STATUS_FAILED
-                        log.error = f'Failed after {MAX_ATTEMPTS} attempts: {error_str[:400]}'
-                        log.sent_at = timezone.now()
-                        log.claim_token = None
-                        log.claimed_at = None
-                    else:
-                        delay_secs = RETRY_DELAYS[min(log.attempts - 1, len(RETRY_DELAYS) - 1)]
-                        log.status = SendLog.STATUS_QUEUED
-                        log.next_attempt_at = timezone.now() + timedelta(seconds=delay_secs)
-                        log.error = f'Transient error (attempt {log.attempts}): {error_str[:300]}'
-                        log.claim_token = None
-                        log.claimed_at = None
-                        retried += 1
-                    log.save()
+                if outcome['retried']:
+                    retried += 1
+                if outcome['failed']:
                     failed += 1
 
         # After campaign batch: check if campaign is now done
