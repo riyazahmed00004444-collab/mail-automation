@@ -477,4 +477,75 @@ class AuthReauthAndCronDispatchTests(TestCase):
             uri = _get_redirect_uri(req)
         self.assertEqual(uri, 'https://bidalert-comms.onrender.com/gmail/callback/')
 
+    @patch('time.sleep')
+    @patch('leads.verifier.verify_email', return_value=(True, 'OK'))
+    @patch('sender.gmail_sender.send_email', return_value=('gid-123', '<mid@bidalert.in>'))
+    @patch('sender.timeutils.in_send_window', return_value=(True, ''))
+    def test_cron_dispatch_caps_batch_at_two_and_paces(self, mock_window, mock_send, mock_verify, mock_sleep):
+        from django.test import override_settings
+
+        setting = Setting.get()
+        setting.paused = False
+        setting.daily_cap = 50
+        setting.per_hour_cap = 10
+        setting.window_start = dt_time(10, 0)
+        setting.window_end = dt_time(17, 0)
+        setting.save()
+        make_credential()
+
+        campaign = make_campaign(name='Burst Cap Test')
+        for i in range(5):
+            lead = make_lead(email=f'burst{i}@gmail.com')
+            SendLog.objects.create(campaign=campaign, lead=lead, status=SendLog.STATUS_QUEUED)
+
+        with override_settings(CRON_SECRET='test-secret'):
+            resp = self.client.get('/api/cron-dispatch?key=test-secret')
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(data['sent_in_batch'], 2)
+        self.assertEqual(data['hourly_cap'], 10)
+        self.assertEqual(mock_send.call_count, 2)
+        # Sleep should be called once (between the 2 emails, not after the last)
+        self.assertEqual(mock_sleep.call_count, 1)
+        delay = mock_sleep.call_args[0][0]
+        self.assertGreaterEqual(delay, 8)
+        self.assertLessEqual(delay, 12)
+
+    @patch('sender.timeutils.in_send_window', return_value=(True, ''))
+    def test_cron_dispatch_respects_hourly_cap(self, mock_window):
+        from django.test import override_settings
+
+        setting = Setting.get()
+        setting.paused = False
+        setting.daily_cap = 50
+        setting.per_hour_cap = 2
+        setting.window_start = dt_time(10, 0)
+        setting.window_end = dt_time(17, 0)
+        setting.save()
+        make_credential()
+
+        campaign = make_campaign(name='Hourly Cap Test')
+        for i in range(2):
+            lead = make_lead(email=f'hr{i}@gmail.com')
+            SendLog.objects.create(
+                campaign=campaign,
+                lead=lead,
+                status=SendLog.STATUS_SENT,
+                sent_at=timezone.now() - timedelta(minutes=10),
+            )
+        queued_lead = make_lead(email='hr_queued@gmail.com')
+        SendLog.objects.create(campaign=campaign, lead=queued_lead, status=SendLog.STATUS_QUEUED)
+
+        with override_settings(CRON_SECRET='test-secret'):
+            resp = self.client.get('/api/cron-dispatch?key=test-secret')
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['status'], 'hourly_cap_reached')
+        self.assertEqual(data['sent_last_hour'], 2)
+        self.assertEqual(data['hourly_cap'], 2)
+
+
 

@@ -95,6 +95,8 @@ def cron_dispatch_api(request):
         if not is_ops:
             return JsonResponse({'status': 'unauthorized', 'error': 'Invalid or missing cron key'}, status=401)
 
+    import math
+    import random
     import time as py_time
     import uuid
     from datetime import timedelta
@@ -104,7 +106,7 @@ def cron_dispatch_api(request):
     from sender.gmail_sender import send_email, ERROR_CLASS_AUTH, ERROR_CLASS_QUOTA
     from sender.engine import (
         _render_body, _get_unsub_url, _claim_rows,
-        handle_send_exception, PLACEHOLDER_RE,
+        _auto_pause_if_needed, handle_send_exception, PLACEHOLDER_RE,
     )
     from sender.timeutils import in_send_window, today_bounds
     from leads.verifier import verify_email
@@ -159,6 +161,33 @@ def cron_dispatch_api(request):
 
     available_slots = daily_cap - sent_today
 
+    # 5b. Check hourly cap (auto = ceil(daily_cap / window_hours))
+    if setting.per_hour_cap:
+        hourly_cap = max(1, setting.per_hour_cap)
+    else:
+        win_start = setting.window_start
+        win_end = setting.window_end
+        start_secs = win_start.hour * 3600 + win_start.minute * 60 + win_start.second
+        end_secs = win_end.hour * 3600 + win_end.minute * 60 + win_end.second
+        window_hours = max(1.0, (end_secs - start_secs) / 3600.0)
+        hourly_cap = max(1, math.ceil(daily_cap / window_hours))
+
+    sent_last_hour = SendLog.objects.filter(
+        status=SendLog.STATUS_SENT,
+        sent_at__gte=now_dt - timedelta(hours=1),
+    ).count()
+    if sent_last_hour >= hourly_cap:
+        msg = f"Hourly cap reached: {sent_last_hour}/{hourly_cap} sent in last hour"
+        setting.last_worker_summary = {'sent': 0, 'blocked_reason': msg, 'status': 'hourly_cap_reached'}
+        setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
+        return JsonResponse({
+            'status': 'hourly_cap_reached',
+            'sent_last_hour': sent_last_hour,
+            'hourly_cap': hourly_cap,
+            'message': msg,
+        })
+    hourly_available = hourly_cap - sent_last_hour
+
     # 6. Check Gmail credential
     cred = GmailCredential.get_active()
     if not cred or cred.needs_reauth:
@@ -182,8 +211,8 @@ def cron_dispatch_api(request):
         setting.save(update_fields=['last_worker_heartbeat', 'last_worker_summary', 'updated_at'])
         return JsonResponse({'status': 'no_campaign', 'message': msg})
 
-    # Set batch size per 5-minute ping: default 6 emails, capped by available slots today
-    batch_size = min(6, available_slots)
+    # Set batch size per cron ping: max 2 emails to avoid burst sending & rate-limit deferrals
+    batch_size = min(2, available_slots, hourly_available)
     my_token = uuid.uuid4()
     campaign = None
     rows = []
@@ -213,7 +242,7 @@ def cron_dispatch_api(request):
         campaign.status = Campaign.STATUS_SENDING
         campaign.save(update_fields=['status'])
 
-    # 8. Dispatch batch with 1.2s humanized pacing (fast, safe inside Gunicorn timeout)
+    # 8. Dispatch batch with 8-12s humanized pacing between sends (safe inside Gunicorn timeout)
     sent_in_batch = 0
     failed_in_batch = 0
     skipped_in_batch = 0
@@ -227,7 +256,7 @@ def cron_dispatch_api(request):
         ).values_list('lead_id', flat=True)
     )
 
-    for log in rows:
+    for idx, log in enumerate(rows):
         lead = log.lead
         recipient_name = lead.name or lead.email.split('@')[0].capitalize()
 
@@ -331,7 +360,10 @@ def cron_dispatch_api(request):
 
             sent_in_batch += 1
             recently_contacted_ids.add(lead.pk)
-            py_time.sleep(1.2)
+            if idx < len(rows) - 1:
+                min_d = max(1, min(8, setting.min_delay_seconds or 8))
+                max_d = max(min_d, min(12, setting.max_delay_seconds or 12))
+                py_time.sleep(random.uniform(min_d, max_d))
 
         except Exception as exc:
             outcome = handle_send_exception(log, lead, cred, setting, exc)
@@ -372,6 +404,11 @@ def cron_dispatch_api(request):
         campaign.finished_at = timezone.now()
         campaign.save(update_fields=['status', 'finished_at'])
 
+    # Post-run bounce-rate circuit breaker
+    auto_pause_reason = ''
+    if sent_in_batch > 0 or failed_in_batch > 0:
+        auto_pause_reason = _auto_pause_if_needed(setting) or ''
+
     # Update summary in DB
     remaining_total = SendLog.objects.filter(status=SendLog.STATUS_QUEUED).count()
     new_sent_today = sent_today + sent_in_batch
@@ -380,10 +417,11 @@ def cron_dispatch_api(request):
         'skipped': skipped_in_batch,
         'sent_today': new_sent_today,
         'daily_cap': daily_cap,
+        'hourly_cap': hourly_cap,
         'failed': failed_in_batch,
         'remaining': remaining_total,
-        'status': 'active',
-        'blocked_reason': '',
+        'status': 'paused' if auto_pause_reason else 'active',
+        'blocked_reason': auto_pause_reason,
     }
     setting.last_worker_summary = summary
     setting.last_worker_heartbeat = timezone.now()
@@ -395,6 +433,8 @@ def cron_dispatch_api(request):
         'failed_in_batch': failed_in_batch,
         'sent_today': new_sent_today,
         'daily_cap': daily_cap,
+        'hourly_cap': hourly_cap,
+        'auto_paused': bool(auto_pause_reason),
         'remaining_queue': remaining_total,
         'campaign': campaign.name,
     })
